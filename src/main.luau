@@ -1096,6 +1096,18 @@ Module{ Name = "FreeClimb", Category = "Movement", Desc = "Climb any wall like a
 			ui.FC.Stop(m, Vector3.zero, 0.4)
 			return
 		end
+		-- top phase: keep climbing straight up until the feet are above the ledge, then walk onto it
+		if c.top then
+			local over = Vector3.new(-c.n.X, 0, -c.n.Z)
+			over = over.Magnitude > 0.01 and over.Unit or Vector3.zero
+			local dn = workspace:Raycast(pos + over * 1.5, Vector3.new(0, -8, 0), RayParams())
+			if (dn and dn.Normal.Y > 0.5 and pos.Y - dn.Position.Y >= 2.8) or now - c.top > 1.5 then
+				ui.FC.Stop(m, over * 10, 0.8)
+				return
+			end
+			m._bv.Velocity = over * 4 + Vector3.new(0, math.max(h.WalkSpeed, 10), 0)
+			return
+		end
 		-- find the wall we are on: straight ahead first, then around inside and outside corners
 		local hit = ui.FC.Wall(pos + n * 0.5, -n, 3.2)
 		if not hit and math.abs(inp.X) > 0.1 then
@@ -1114,10 +1126,7 @@ Module{ Name = "FreeClimb", Category = "Movement", Desc = "Climb any wall like a
 		if inp.Y > 0.1 then
 			local head = ui.FC.Wall(pos + Vector3.new(0, 2.6, 0) + hit.Normal * 0.5, -hit.Normal, 3.2)
 			if not head then
-				local over = Vector3.new(-hit.Normal.X, 0, -hit.Normal.Z)
-				over = over.Magnitude > 0.01 and over.Unit or Vector3.zero
-				r.CFrame = CFrame.new(pos + Vector3.new(0, 3.4, 0) + over * 2.6) * r.CFrame.Rotation
-				ui.FC.Stop(m, over * 10, 0.8)
+				c.n, c.top = hit.Normal, now
 				return
 			end
 		end
@@ -2104,6 +2113,7 @@ Module{ Name = "Freecam", Category = "Render", Desc = "Detaches the camera so yo
 		local r = Root()
 		m._anch = nil
 		if r and m.Values["Freeze Character"] then m._anch = r.Anchored; r.Anchored = true end
+
 		if UIS.TouchEnabled then
 			m._tUp, m._tDn = ui.TouchBtn("UP", 1), ui.TouchBtn("DOWN", 0)
 			-- drag any free spot on the screen to look around
@@ -3543,11 +3553,28 @@ function ui.TK.Key(name)
 	return ok and k or nil
 end
 -- other players only see a part move if you own its physics, so the claim is made several ways and checked
+ui.TK._claimers = 0
+function ui.TK.ClaimLoop()
+	if ui.TK._claiming then return end
+	ui.TK._claiming = true
+	Conn(RunService.Heartbeat:Connect(function()
+		if ui.TK._claimers <= 0 then ui.TK._claiming = false; return true end
+		ui.TK.Claim()
+	end))
+end
+function ui.TK.ClaimStart() ui.TK._claimers = ui.TK._claimers + 1; ui.TK.ClaimLoop() end
+function ui.TK.ClaimStop() ui.TK._claimers = math.max(0, ui.TK._claimers - 1) end
 function ui.TK.Claim()
+	pcall(function() LP.ReplicationFocus = workspace end)
 	pcall(function() sethiddenproperty(LP, "SimulationRadius", 1e9) end)
 	pcall(function() sethiddenproperty(LP, "MaximumSimulationRadius", 1e9) end)
 	pcall(function() LP.MaximumSimulationRadius = 1e9 end)
 	if type(setsimulationradius) == "function" then pcall(setsimulationradius, 1e9, 1e9) end
+end
+function ui.TK.Keep(part)
+	if not part.CustomPhysicalProperties or part.CustomPhysicalProperties.Density > 0 then
+		pcall(function() part.CustomPhysicalProperties = PhysicalProperties.new(0.01, 0, 0, 0, 0) end)
+	end
 end
 function ui.TK.Owned(part)
 	if type(isnetworkowner) ~= "function" then return true end
@@ -3591,8 +3618,22 @@ function ui.TK.Near(pos, radius, players, anchored, skip)
 end
 -- Override: parts that someone else owns cannot be moved by physics from here, so they are anchored for you only and moved by CFrame.
 -- Other players' updates to an anchored part are not applied on your screen, so you decide where it is.
-function ui.TK.Ov() end
-function ui.TK.OvClear() end
+-- contest: a part someone else is actively driving (like a spin/tornado script) is anchored on your screen only
+-- and placed directly each frame, so your placement wins the race against their writes. Screen-only, like everything here.
+function ui.TK.Ov(m, part, on)
+	m._ov = m._ov or {}
+	if on then
+		if not m._ov[part] then m._ov[part] = part.Anchored end
+		if not part.Anchored then part.Anchored = true end
+	elseif m._ov[part] ~= nil then
+		local was = m._ov[part]; m._ov[part] = nil
+		if part.Parent then part.Anchored = was end
+	end
+end
+function ui.TK.OvClear(m)
+	for part, was in pairs(m._ov or {}) do if part.Parent then part.Anchored = was end end
+	m._ov = {}
+end
 -- every loose assembly root within radius: spatial search, deep scan (cached) and anything already overridden
 function ui.TK.Roots(m, pos, radius, players, deep)
 	local out, seen, now = {}, {}, os.clock()
@@ -3657,10 +3698,36 @@ function ui.TK.PickDeep(m)
 	end
 	return best, bt
 end
+-- held parts do not collide with or touch you, and get their collision back only once they are away from you
+function ui.TK.Ghost(list)
+	local saved = {}
+	for _, q in ipairs(list) do
+		saved[#saved + 1] = { q, q.CanCollide, q.CanTouch }
+		q.CanCollide = false; q.CanTouch = false
+	end
+	return saved
+end
+function ui.TK.Unghost(saved)
+	task.spawn(function()
+		local t = os.clock()
+		while os.clock() - t < 8 do
+			local r, near = Root(), false
+			for _, e in ipairs(saved) do
+				if r and e[1].Parent and (e[1].Position - r.Position).Magnitude < 12 then near = true break end
+			end
+			if not near then break end
+			task.wait(0.25)
+		end
+		for _, e in ipairs(saved) do
+			if e[1].Parent then pcall(function() e[1].CanCollide = e[2]; e[1].CanTouch = e[3] end) end
+		end
+	end)
+end
 function ui.TK.Release(m)
 	local g = m._grab
 	if not g then return end
 	m._grab = nil
+	if g.saved then ui.TK.Unghost(g.saved) end
 	for _, o in ipairs({ g.ap, g.ao, g.a0, g.anchor }) do pcall(function() o:Destroy() end) end
 	for _, e in ipairs(g.extra or {}) do
 		for _, o in ipairs(e.objs) do pcall(function() o:Destroy() end) end
@@ -3716,7 +3783,9 @@ function ui.TK.Grab(m)
 		e.off = anchor.CFrame:ToObjectSpace(e.part.CFrame)
 		if m.Values["Override Owners"] and not ui.TK.Owned(e.part) then ui.TK.Ov(m, e.part, true) end
 	end
-	m._grab = { part = part, was = was, extra = extra, dist = math.clamp(dist, 4, m.Values.Reach * 2), anchor = anchor, a0 = a0, ap = ap, ao = ao, hls = hls, rot = part.CFrame.Rotation }
+	local held = { part }
+	for _, e in ipairs(extra) do held[#held + 1] = e.part end
+	m._grab = { saved = ui.TK.Ghost(held), part = part, was = was, extra = extra, dist = math.clamp(dist, 4, m.Values.Reach * 2), anchor = anchor, a0 = a0, ap = ap, ao = ao, hls = hls, rot = part.CFrame.Rotation }
 	game:GetService("ContextActionService"):BindActionAtPriority("ZenithTKWheel", function(_, state, input)
 		if m._grab and state == Enum.UserInputState.Change then
 			m._grab.dist = math.clamp(m._grab.dist + input.Position.Z * 4, 4, m.Values.Reach * 2)
@@ -3943,18 +4012,18 @@ Module{ Name = "SafeMode", Category = "Player", Desc = "Your position, speed and
 Module{ Name = "AntiPartFling", Category = "Player", Desc = "Stops parts from flinging you. Loose parts near you stop colliding with you, and Seize claims their physics, stops them and removes forces other players attached. Runs a few times a second and only touches each part when needed.",
 	Settings = {
 		Slider("Radius", 10, 300, 5, 60, "How far around you loose parts are neutralized, in studs."),
-		Toggle("Seize Parts", true, "Claims physics ownership of nearby parts, stops them and strips movers other players attached."),
+		Toggle("Seize Parts", true, "Claims and stops nearby parts continuously, every frame, and strips movers other players attached."),
 		Toggle("Deep Scan", false, "Also finds parts that spatial searches miss (CanQuery off). Heavier on big maps."),
 	},
-	OnEnable = function(m) m._cc, m._t, m._claim, m._deep, m._done = setmetatable({}, { __mode = "k" }), 0, 0, 0, setmetatable({}, { __mode = "k" }) end,
-	OnDisable = function(m) ui.SM.RestoreParts(m) end,
+	OnEnable = function(m) m._cc, m._t, m._deep, m._done = setmetatable({}, { __mode = "k" }), 0, 0, setmetatable({}, { __mode = "k" }); if m.Values["Seize Parts"] then ui.TK.ClaimStart() end end,
+	OnDisable = function(m) ui.SM.RestoreParts(m); if m.Values["Seize Parts"] then ui.TK.ClaimStop() end end,
+	OnChanged = function(m, name) if name == "Seize Parts" then if m.Values["Seize Parts"] then ui.TK.ClaimStart() else ui.TK.ClaimStop() end end end,
 	OnTick = function(m, dt)
 		m._t = m._t + dt
 		if m._t < 0.12 then return end
 		m._t = 0
 		local r = Root(); if not r then return end
 		local V, now = m.Values, os.clock()
-		if V["Seize Parts"] and now - m._claim > 1 then m._claim = now; ui.TK.Claim() end
 		local op = OverlapParams.new()
 		op.FilterType = Enum.RaycastFilterType.Exclude
 		local skip = {}
@@ -4001,12 +4070,11 @@ Module{ Name = "PartBlast", Category = "Utility", Desc = "While on, every loose 
 		Toggle("Include Anchored", false, "Also unanchors and launches anchored parts, for you."),
 		Toggle("Include Players", false, "Also launches other players' characters."),
 	},
-	OnEnable = function(m) m._claim, m._deep, m._ov = 0, 0, {} end,
-	OnDisable = function(m) ui.TK.OvClear(m) end,
+	OnEnable = function(m) m._deep, m._ov = 0, {}; ui.TK.ClaimStart() end,
+	OnDisable = function(m) ui.TK.OvClear(m); ui.TK.ClaimStop() end,
 	OnTick = function(m, dt)
 		local r = Root(); if not r then return end
 		local V, now = m.Values, os.clock()
-		if now - m._claim > 0.4 then m._claim = now; ui.TK.Claim() end
 		local roots, seen = {}, {}
 		if V["Deep Scan"] then
 			if now - m._deep > 0.2 then m._deep = now; m._list = ui.TK.Near(r.Position, V.Range, V["Include Players"], V["Include Anchored"]) end
@@ -4034,6 +4102,7 @@ Module{ Name = "PartBlast", Category = "Utility", Desc = "While on, every loose 
 		for part in pairs(m._ov) do if part.Parent and not seen[part] then seen[part] = true; roots[#roots + 1] = part end end
 		for _, root in ipairs(roots) do
 			if not ui.TK.Owned(root) then continue end
+			ui.TK.Keep(root)
 			local ov = false
 			if root.Anchored then root.Anchored = false end
 			local dir
@@ -4066,41 +4135,99 @@ Module{ Name = "PartControl", Category = "Player", Desc = "Controls every loose 
 		Slider("Speed", 1, 100, 1, 12, "Orbit and Pull In speed."),
 		Toggle("Deep Scan", true, "Reads every part in the world, so parts that normal searches skip are controlled too."),
 		Toggle("Include Players", false, "Also controls other players' characters."),
+		Toggle("Force Override", false, "For a part another script is actively driving (like a spin or tornado script) and you cannot take real ownership of, this anchors it for your screen only and places it directly each frame, so your placement wins the race against their writes on your screen. Only matters for parts something else is actively moving; it does nothing to a part that is not being moved."),
 	},
-	OnEnable = function(m) m._claim, m._deep, m._ov = 0, 0, {} end,
-	OnDisable = function(m) ui.TK.OvClear(m) end,
+	OnEnable = function(m) m._deep, m._ov = 0, {}; ui.TK.ClaimStart() end,
+	OnDisable = function(m) ui.TK.OvClear(m); ui.TK.ClaimStop() end,
+	OnRender = function(m, dt)
+		local r = Root(); if not r then return end
+		local V, now = m.Values, os.clock()
+		local roots = ui.TK.Roots(m, r.Position, V.Radius, V["Include Players"], V["Deep Scan"])
+		local n = math.min(#roots, 250)
+		local cnt, stillOv = 0, {}
+		for i = 1, n do
+			local part = roots[i]
+			local owned = ui.TK.Owned(part)
+			if owned or V["Force Override"] then
+				local d = part.Position - r.Position
+				local dist = d.Magnitude
+				local goal
+				if V.Mode == "Freeze" then
+					goal = part.Position
+				elseif V.Mode == "Push Out" then
+					if dist < V.Bubble then goal = r.Position + (dist > 0.1 and d.Unit or Vector3.xAxis) * V.Bubble end
+				elseif V.Mode == "Orbit" then
+					local a = now * V.Speed * 0.15 + i * 6.2832 / n
+					goal = r.Position + Vector3.new(math.cos(a) * V.Bubble, 2 + (i % 5), math.sin(a) * V.Bubble)
+				else
+					goal = r.Position + Vector3.new(0, 6, 0) + (dist > 0.1 and d.Unit or Vector3.xAxis) * V.Bubble
+				end
+				if owned then
+					cnt = cnt + 1
+					if goal then
+						local vel = (goal - part.Position) * V.Speed * 0.5
+						if vel.Magnitude > 150 then vel = vel.Unit * 150 end
+						ui.TK.Keep(part); part.AssemblyLinearVelocity = vel; part.AssemblyAngularVelocity = Vector3.zero
+					end
+				elseif goal then
+					ui.TK.Ov(m, part, true)
+					stillOv[part] = true
+					part.CFrame = part.CFrame.Rotation + part.Position:Lerp(goal, math.min(1, dt * math.max(V.Speed, 8)))
+					part.AssemblyLinearVelocity = Vector3.zero
+				end
+			end
+		end
+		for part in pairs(m._ov or {}) do if not stillOv[part] then ui.TK.Ov(m, part, false) end end
+		if not m._warned and #roots > 0 and cnt == 0 and not V["Force Override"] then m._warned = true; ui.Notify("None of the nearby parts are owned by you. Turn on Force Override to contest parts something else is moving", false) end
+	end }
+
+Module{ Name = "PartMagnet", Category = "Utility", Desc = "The opposite of PartBlast: pulls every loose part toward your character instead of away. Lets you grab parts someone is using to fling another player before those parts reach them, since parts attracted to you no longer hit anyone else.",
+	Settings = {
+		Slider("Range", 10, 1000, 5, 150, "How far around you parts are pulled from, in studs."),
+		Slider("Power", 50, 50000, 50, 4000, "How fast parts are pulled toward you, in studs per second."),
+		Toggle("Deep Scan", true, "Reads every part in the world, so parts that normal searches skip are pulled too."),
+		Toggle("Include Anchored", false, "Also unanchors and pulls anchored parts, for you."),
+		Toggle("Include Players", false, "Also pulls other players' characters toward you."),
+		Toggle("Force Override", false, "For a part something else is actively driving and you cannot win real ownership of, holds it on your screen so it still comes to you."),
+	},
+	OnEnable = function(m) m._deep, m._ov = 0, {}; ui.TK.ClaimStart() end,
+	OnDisable = function(m) ui.TK.OvClear(m); ui.TK.ClaimStop() end,
 	OnTick = function(m, dt)
 		local r = Root(); if not r then return end
 		local V, now = m.Values, os.clock()
-		if now - m._claim > 0.4 then m._claim = now; ui.TK.Claim() end
-		local roots = ui.TK.Roots(m, r.Position, V.Radius, V["Include Players"], V["Deep Scan"])
-		local n = math.min(#roots, 250)
-		local cnt = 0
-		for i = 1, n do
-			local part = roots[i]
-			if ui.TK.Owned(part) then
-				cnt = cnt + 1
-				local d = part.Position - r.Position
-				local dist = d.Magnitude
-				local vel
-				if V.Mode == "Freeze" then vel = Vector3.zero
-				elseif V.Mode == "Push Out" then
-					if dist < V.Bubble then vel = (dist > 0.1 and d.Unit or Vector3.xAxis) * math.max(40, V.Speed * 5) end
-				else
-					local goal
-					if V.Mode == "Orbit" then
-						local a = now * V.Speed * 0.15 + i * 6.2832 / n
-						goal = r.Position + Vector3.new(math.cos(a) * V.Bubble, 2 + (i % 5), math.sin(a) * V.Bubble)
-					else
-						goal = r.Position + Vector3.new(0, 6, 0) + (dist > 0.1 and d.Unit or Vector3.xAxis) * V.Bubble
-					end
-					vel = (goal - part.Position) * V.Speed * 0.5
-					if vel.Magnitude > 150 then vel = vel.Unit * 150 end
-				end
-				if vel then part.AssemblyLinearVelocity = vel; part.AssemblyAngularVelocity = Vector3.zero end
+		local roots, seen = {}, {}
+		if V["Deep Scan"] then
+			if now - m._deep > 0.2 then m._deep = now; m._list = ui.TK.Near(r.Position, V.Range, V["Include Players"], V["Include Anchored"]) end
+			for _, p in ipairs(m._list or {}) do if p.Parent and not seen[p] then seen[p] = true; roots[#roots + 1] = p end end
+		end
+		local op = OverlapParams.new()
+		op.FilterType = Enum.RaycastFilterType.Exclude
+		local skip = { LP.Character }
+		if not V["Include Players"] then
+			for _, p in ipairs(Players:GetPlayers()) do if p.Character then skip[#skip + 1] = p.Character end end
+		end
+		op.FilterDescendantsInstances = skip
+		for _, part in ipairs(workspace:GetPartBoundsInRadius(r.Position, V.Range, op)) do
+			local root = part.Anchored and part or (part.AssemblyRootPart or part)
+			if (V["Include Anchored"] or not root.Anchored) and not seen[root] then seen[root] = true; roots[#roots + 1] = root end
+		end
+		local stillOv = {}
+		for _, root in ipairs(roots) do
+			local d = r.Position - root.Position
+			if d.Magnitude < 2 then continue end
+			local dir = d.Unit
+			if ui.TK.Owned(root) then
+				if root.Anchored then root.Anchored = false end
+				ui.TK.Keep(root)
+				root.AssemblyLinearVelocity = dir * V.Power
+				root.AssemblyAngularVelocity = Vector3.zero
+			elseif V["Force Override"] then
+				ui.TK.Ov(m, root, true)
+				stillOv[root] = true
+				root.CFrame = root.CFrame.Rotation + root.Position:Lerp(r.Position, math.min(1, dt * math.max(V.Power / 100, 8)))
 			end
 		end
-		if not m._warned and #roots > 0 and cnt == 0 then m._warned = true; ui.Notify("None of the nearby parts are owned by you, so nothing was moved", false) end
+		for part in pairs(m._ov or {}) do if not stillOv[part] then ui.TK.Ov(m, part, false) end end
 	end }
 
 -- Instant Respawn: asks the server to respawn you as soon as you die (needs an executor that can fire that signal),
